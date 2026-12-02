@@ -75,6 +75,13 @@
 //  the game has never run yet (UE4 paks); compute guessing reads DXIL shaders too;
 //  [Advanced] CacheCores (off by default) keeps the game on a Ryzen X3D's V-Cache die;
 //  thread counts follow the processors the game may use.
+//  0.6.0 (WILD HEARTS, Koei Tecmo's Katana engine): pipelines made with
+//  CreateGraphicsPipelineState / CreateComputePipelineState go through the recorder,
+//  preloader and stand-ins too ([Shaders] ClassicCalls); loads as dinput8.dll or dxgi.dll
+//  as well (only the first copy loaded runs); [Fix] HighPerformancePower (High performance
+//  power plan while the game runs); diagnostics: GPU timestamps per submission
+//  ([Diagnostics] GpuProfile), every Sleep the game makes (SleepLog), the busiest threads
+//  of an engine with unnamed threads (Threads = *).
 //
 //  Logging (glidepath.ini), ordered by detail as in Mouse Fix: 1 = what
 //  was hooked and any errors, then quiet. 2 = also a HITCH line per slow
@@ -121,7 +128,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.5.1";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.6.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -839,20 +846,148 @@ static void Log2(const char* fmt, ...)
     va_list ap; va_start(ap, fmt); LogWriteAt(-1, fmt, ap); va_end(ap);
 }
 
+// GLIDEPATH: [Fix] HighPerformancePower - Windows' High performance power plan while the game
+// runs, the plan it had back when the game ends. Wild Hearts stuttered on the Balanced plan
+// (cores parked, by Windows and by AMD's 3D V-Cache driver, and the game's threads queueing for
+// the ones awake) and ran with no stutter at all on High performance (2026-12-02).
+// The plan goes back as the game exits: NtTerminateProcess is hooked, and the first call that
+// ends this process puts the old plan back before passing it on (a hidden helper process that
+// waited for the game was tried first - the EA app ends a game's child processes with it). If
+// the game dies without that call, glidepath_powerplan.txt (the plan to put back) is still
+// there, and the next launch restores from it.
+#include <powrprof.h>
+#pragma comment(lib, "powrprof.lib")
+#pragma comment(lib, "ole32.lib")   // CLSIDFromString
+static void GuidText(const GUID& g, wchar_t* out, size_t n)
+{
+    _snwprintf_s(out, n, _TRUNCATE, L"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 g.Data1, g.Data2, g.Data3, g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+}
+bool GpHookCode(void* target, void* detour, void** orig);
+static GUID g_powerRestore = {};
+static volatile LONG g_powerActive = 0;
+static char g_powerNote[MAX_PATH] = "";
+static void PowerRestoreNow(const char* why)
+{
+    if (!InterlockedExchange(&g_powerActive, 0)) return;
+    DWORD err = PowerSetActiveScheme(NULL, &g_powerRestore);
+    if (err == ERROR_SUCCESS && g_powerNote[0]) DeleteFileA(g_powerNote);
+    Log("POWER: %s - power plan put back (%s)", why, err == ERROR_SUCCESS ? "done" : "FAILED");
+}
+typedef LONG (NTAPI* PFN_NtTerminateProcess)(HANDLE, LONG);
+static PFN_NtTerminateProcess o_NtTerminateProcess = NULL;
+static LONG NTAPI h_NtTerminateProcess(HANDLE h, LONG status)
+{
+    // NULL: ExitProcess ending the other threads first; -1 / our handle: the end itself
+    if (!h || h == GetCurrentProcess() || GetProcessId(h) == GetCurrentProcessId()) PowerRestoreNow("the game is exiting");
+    return o_NtTerminateProcess(h, status);
+}
+static void PowerInstallExitHook()   // after MinHook is up
+{
+    if (!g_powerActive) return;
+    void* t = (void*)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtTerminateProcess");
+    if (!t || !GpHookCode(t, (void*)h_NtTerminateProcess, (void**)&o_NtTerminateProcess))
+        Log("POWER: exit hook failed - the power plan goes back at the next launch instead");
+}
+static void HighPerformancePower(const char* ini)
+{
+    char path[MAX_PATH];
+    strcpy_s(path, sizeof(path), ini);
+    char* slash = strrchr(path, '\\');
+    if (!slash) return;
+    strcpy_s(slash + 1, path + sizeof(path) - (slash + 1), "glidepath_powerplan.txt");
+    strcpy_s(g_powerNote, sizeof(g_powerNote), path);
+
+    GUID* active = NULL;
+    if (PowerGetActiveScheme(NULL, &active) != ERROR_SUCCESS || !active) { Log("POWER: can't read the active power plan"); return; }
+    GUID cur = *active;
+    LocalFree(active);
+
+    // a plan left over from a launch whose restore didn't run
+    GUID saved = {}; bool haveSaved = false;
+    {
+        FILE* f = NULL;
+        if (fopen_s(&f, path, "rb") == 0 && f)
+        {
+            char line[64] = {}; fgets(line, sizeof(line), f); fclose(f);
+            wchar_t w[64]; MultiByteToWideChar(CP_ACP, 0, line, -1, w, 64);
+            for (wchar_t* c = w; *c; ++c) if (*c == L'\r' || *c == L'\n') *c = 0;
+            wchar_t b[72]; _snwprintf_s(b, 72, _TRUNCATE, L"{%s}", w);
+            haveSaved = SUCCEEDED(CLSIDFromString(b, &saved));
+        }
+    }
+
+    if (!GetPrivateProfileIntA("Fix", "HighPerformancePower", 0, ini))
+    {
+        if (haveSaved && IsEqualGUID(cur, GUID_MIN_POWER_SAVINGS))
+        {
+            PowerSetActiveScheme(NULL, &saved);
+            Log("POWER: HighPerformancePower is off - put back the power plan saved by an earlier launch");
+        }
+        if (haveSaved) DeleteFileA(path);
+        return;
+    }
+    GUID restore = (haveSaved && IsEqualGUID(cur, GUID_MIN_POWER_SAVINGS)) ? saved : cur;
+    if (IsEqualGUID(restore, GUID_MIN_POWER_SAVINGS)) { Log("POWER: High performance is already the active plan - nothing to do"); DeleteFileA(path); return; }
+
+    wchar_t rs[64]; GuidText(restore, rs, 64);
+    {
+        FILE* f = NULL;
+        if (fopen_s(&f, path, "wb") == 0 && f) { fprintf(f, "%ls\r\n", rs); fclose(f); }
+    }
+    DWORD err = PowerSetActiveScheme(NULL, &GUID_MIN_POWER_SAVINGS);
+    if (err != ERROR_SUCCESS) { Log("POWER: switching to High performance failed (error %lu)", err); DeleteFileA(path); return; }
+
+    g_powerRestore = restore;
+    InterlockedExchange(&g_powerActive, 1);
+    Log("POWER: High performance power plan on for this session; %ls goes back when the game exits ([Fix] HighPerformancePower)", rs);
+}
+
+// GLIDEPATH: [Fix] TimerResolutionUs - the game's Sleep() calls wake at this granularity
+// instead of Windows' default 15.6 ms tick. Wild Hearts' main thread waits for its workers
+// in a Sleep loop; at 15.6 ms each such wait turned an 8 ms frame into 23, 39 or 70 ms
+// (2026-12-02: hitches clustered at 8 + n x 15.6 ms, the main thread in NtDelayExecution).
+// Windows 11 also stops honouring a process's timer request while its window is hidden,
+// so that throttling is switched off for the game. 0 = leave the timer alone.
+static void SetTimerResolution(const char* ini)
+{
+    int us = GetPrivateProfileIntA("Fix", "TimerResolutionUs", 0, ini);
+    if (us <= 0) return;
+    if (us < 500) us = 500;
+    if (us > 15625) us = 15625;
+    typedef LONG (NTAPI* PFN_NtSetTimerResolution)(ULONG, BOOLEAN, PULONG);
+    typedef LONG (NTAPI* PFN_NtQueryTimerResolution)(PULONG, PULONG, PULONG);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    PFN_NtSetTimerResolution set = nt ? (PFN_NtSetTimerResolution)GetProcAddress(nt, "NtSetTimerResolution") : NULL;
+    PFN_NtQueryTimerResolution query = nt ? (PFN_NtQueryTimerResolution)GetProcAddress(nt, "NtQueryTimerResolution") : NULL;
+    if (!set) { Log("TIMER: NtSetTimerResolution not found"); return; }
+    ULONG minR = 0, maxR = 0, before = 0, actual = 0;
+    if (query) query(&minR, &maxR, &before);
+    PROCESS_POWER_THROTTLING_STATE pt = {};
+    pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pt.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    pt.StateMask = 0;   // never ignore this process's timer request, never run it in efficiency mode (EcoQoS)
+    BOOL ptOk = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof(pt));
+    LONG st = set((ULONG)us * 10, TRUE, &actual);
+    Log("TIMER: timer resolution %.2f ms -> %.2f ms (asked %.2f ms, status 0x%08lX)%s ([Fix] TimerResolutionUs)",
+        before / 10000.0, actual / 10000.0, us / 1000.0, (unsigned long)st, ptOk ? "" : " - power throttling setting refused");
+}
+
 // GLIDEPATH: [Advanced] CacheCores - on a CPU whose cores don't all share the same size of
 // L3 cache (Ryzen X3D with two dies: one die has the 3D V-Cache), keep the game on the cores
 // with the larger L3. AMD's driver does this only for programs it recognizes as games; a game
 // it didn't recognize ran spread over both dies (Galactic Racer, 2026-12-02).
 static void KeepOnCacheCores(const char* ini)
 {
-    if (!GetPrivateProfileIntA("Advanced", "CacheCores", 0, ini)) { Log("CPU: CacheCores = 0 - Windows picks the cores"); return; }
+    int mode = GetPrivateProfileIntA("Advanced", "CacheCores", 0, ini);   // 1 = the V-Cache die, 2 = the other (faster-clocked) die
+    if (mode != 1 && mode != 2) { Log("CPU: CacheCores = 0 - Windows picks the cores"); return; }
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationCache, NULL, &len);
     if (!len) return;
     BYTE* buf = (BYTE*)malloc(len);
     if (!buf) return;
     if (!GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) { free(buf); return; }
-    DWORD bigSize = 0, smallSize = 0xFFFFFFFF; GROUP_AFFINITY big = {}; int l3s = 0;
+    DWORD bigSize = 0, smallSize = 0xFFFFFFFF; GROUP_AFFINITY big = {}, smallMask = {}; int l3s = 0;
     for (DWORD off = 0; off < len; )
     {
         auto* e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
@@ -860,7 +995,7 @@ static void KeepOnCacheCores(const char* ini)
         {
             ++l3s;
             if (e->Cache.CacheSize > bigSize) { bigSize = e->Cache.CacheSize; big = e->Cache.GroupMask; }
-            if (e->Cache.CacheSize < smallSize) smallSize = e->Cache.CacheSize;
+            if (e->Cache.CacheSize < smallSize) { smallSize = e->Cache.CacheSize; smallMask = e->Cache.GroupMask; }
         }
         off += e->Size;
     }
@@ -873,13 +1008,13 @@ static void KeepOnCacheCores(const char* ini)
     // outside these just keep the process's cores (Windows refuses such a mask).
     DWORD_PTR procMask = 0, sysMask = 0;
     GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask);
-    DWORD_PTR want = (DWORD_PTR)big.Mask & sysMask;
+    DWORD_PTR want = (DWORD_PTR)(mode == 2 ? smallMask.Mask : big.Mask) & sysMask;
     WORD groups = GetActiveProcessorGroupCount();
     if (groups > 1 || !want) { Log("CPU: CacheCores - more than one processor group, left to Windows"); return; }
     if (!SetProcessAffinityMask(GetCurrentProcess(), want)) { Log("CPU: CacheCores - setting the cores failed (error %lu)", GetLastError()); return; }
     int n = 0; for (DWORD_PTR m = want; m; m &= m - 1) ++n;
-    Log("CPU: game kept on the cores with the larger L3 cache (%lu MB against %lu MB): %d logical processors, mask 0x%llX ([Advanced] CacheCores)",
-        bigSize >> 20, smallSize >> 20, n, (unsigned long long)want);
+    Log("CPU: game kept on the cores with the %s L3 cache (%lu MB; the others have %lu MB): %d logical processors, mask 0x%llX ([Advanced] CacheCores = %d)",
+        mode == 2 ? "smaller" : "larger", (mode == 2 ? smallSize : bigSize) >> 20, (mode == 2 ? bigSize : smallSize) >> 20, n, (unsigned long long)want, mode);
 }
 
 #include "frostbite.h"   // type records, memory scans, live settings objects
@@ -1147,17 +1282,92 @@ static void PsoDone(LONGLONG t0)
     for (LONG64 m = g_pso.frameLongest; d > m; m = g_pso.frameLongest)
         if (InterlockedCompareExchange64(&g_pso.frameLongest, d, m) == m) break;
 }
+// GLIDEPATH: [Shaders] ClassicCalls - pipelines made with CreateGraphicsPipelineState /
+// CreateComputePipelineState (games not on Unreal, e.g. Wild Hearts' Katana engine) are
+// rewritten as the same pipeline in stream form and go through PsoCreateStream, so they are
+// recorded, preloaded, held and stood in for like Unreal's CreatePipelineState ones. Every
+// field of the desc becomes a subobject, so nothing falls back to a stream default.
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE T, typename I> struct alignas(void*) GpSub { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; I inner; };
+struct GpStream
+{
+    alignas(void*) BYTE buf[1024]; size_t n = 0; bool ok = true;
+    template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE T, typename I> void Add(const I& v)
+    {
+        GpSub<T, I> s; s.type = T; s.inner = v;
+        if (n + sizeof(s) > sizeof(buf)) { ok = false; return; }
+        memcpy(buf + n, &s, sizeof(s)); n += sizeof(s);
+    }
+};
+static int g_classicCalls = -1;
+static bool ClassicCalls()
+{
+    if (g_classicCalls < 0) g_classicCalls = GetPrivateProfileIntA("Shaders", "ClassicCalls", 1, g_files.iniPath) ? 1 : 0;
+    return g_classicCalls == 1 && o_CPS;
+}
 static HRESULT STDMETHODCALLTYPE h_CGPS(ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp)
 {
     LONGLONG t0 = Now();
-    HRESULT hr = o_CGPS(d, desc, riid, pp);
+    HRESULT hr;
+    if (desc && ClassicCalls())
+    {
+        GpStream s;
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE>(desc->pRootSignature);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS>(desc->VS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS>(desc->PS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS>(desc->DS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS>(desc->HS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS>(desc->GS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT>(desc->StreamOutput);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND>(desc->BlendState);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK>(desc->SampleMask);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER>(desc->RasterizerState);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL>(desc->DepthStencilState);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT>(desc->InputLayout);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE>(desc->IBStripCutValue);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY>(desc->PrimitiveTopologyType);
+        D3D12_RT_FORMAT_ARRAY rt = {}; rt.NumRenderTargets = desc->NumRenderTargets;
+        for (int i = 0; i < 8; ++i) rt.RTFormats[i] = desc->RTVFormats[i];
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS>(rt);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT>(desc->DSVFormat);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC>(desc->SampleDesc);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK>(desc->NodeMask);
+        if (desc->CachedPSO.pCachedBlob && desc->CachedPSO.CachedBlobSizeInBytes)
+            s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO>(desc->CachedPSO);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS>(desc->Flags);
+        D3D12_PIPELINE_STATE_STREAM_DESC sd = { s.n, s.buf };
+        hr = s.ok ? PsoCreateStream(d, &sd, riid, pp, o_CPS) : o_CGPS(d, desc, riid, pp);
+        if (FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED && s.ok)
+        {   // the stream form refused: the game's own call, as it was
+            static volatile LONG warned; if (!InterlockedExchange(&warned, 1)) Log("SHADERS: a graphics pipeline in stream form failed (0x%08lX) - made the game's way", (unsigned long)hr);
+            hr = o_CGPS(d, desc, riid, pp);
+        }
+    }
+    else hr = o_CGPS(d, desc, riid, pp);
     PsoDone(t0);
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE h_CCPS(ID3D12Device* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp)
 {
     LONGLONG t0 = Now();
-    HRESULT hr = o_CCPS(d, desc, riid, pp);
+    HRESULT hr;
+    if (desc && ClassicCalls())
+    {
+        GpStream s;
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE>(desc->pRootSignature);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS>(desc->CS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK>(desc->NodeMask);
+        if (desc->CachedPSO.pCachedBlob && desc->CachedPSO.CachedBlobSizeInBytes)
+            s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO>(desc->CachedPSO);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS>(desc->Flags);
+        D3D12_PIPELINE_STATE_STREAM_DESC sd = { s.n, s.buf };
+        hr = s.ok ? PsoCreateStream(d, &sd, riid, pp, o_CPS) : o_CCPS(d, desc, riid, pp);
+        if (FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED && s.ok)
+        {   // the stream form refused: the game's own call, as it was
+            static volatile LONG warned; if (!InterlockedExchange(&warned, 1)) Log("SHADERS: a compute pipeline in stream form failed (0x%08lX) - made the game's way", (unsigned long)hr);
+            hr = o_CCPS(d, desc, riid, pp);
+        }
+    }
+    else hr = o_CCPS(d, desc, riid, pp);
     PsoDone(t0);
     return hr;
 }
@@ -2682,6 +2892,275 @@ static Stats g_stats;   // touched by the presenting thread only
 
 static void NoteFrame(LONGLONG end, double ms);   // crash info, below
 static volatile LONG g_kmtFrames;   // GLIDEPATH 0.4: 1 = frames are counted at the kernel present calls
+// GLIDEPATH: GPU frame timing - when each frame's GPU work finished. At every Present a
+// fence of ours is signalled on the game's direct queue (the last one it submitted to); a
+// thread notes when each value completes. A hitch line then says whether the GPU was
+// behind (its frames finishing far apart) or the CPU stalled on its own (Wild Hearts'
+// main thread sleeping in a wait loop, 2026-12-02).
+static ID3D12CommandQueue* volatile g_gpuQ = NULL;
+static ID3D12Fence* g_gpuFence = NULL;
+static HANDLE g_gpuEvent = NULL;
+static volatile LONG64 g_gpuSignalled = 0, g_gpuCompleted = 0;
+static LONGLONG g_gpuDone[256], g_gpuSent[256];
+// GPU waits on fences the game signals from the CPU (ID3D12Fence::Signal): when each wait
+// was queued, and how long until the CPU signalled it - an upper bound on how long the GPU
+// may have sat idle at that wait.
+struct PendWait { void* fence; UINT64 v; LONGLONG queued; volatile LONG live; };
+static PendWait g_pw[128];
+static volatile LONG g_pwNext = 0;
+static volatile LONG g_cpuSigCount = 0;
+static volatile LONG64 g_cpuSigMax = 0;
+typedef HRESULT (STDMETHODCALLTYPE* PFN_FenceSignal)(ID3D12Fence*, UINT64);
+static PFN_FenceSignal o_FenceSignal = NULL;
+struct PollCount { void* volatile fence; volatile LONG n; };
+static PollCount g_polls[64];
+typedef UINT64 (STDMETHODCALLTYPE* PFN_FenceCompleted)(ID3D12Fence*);
+static PFN_FenceCompleted o_FenceCompleted = NULL;
+static UINT64 STDMETHODCALLTYPE h_FenceCompleted(ID3D12Fence* f)
+{
+    if (f != g_gpuFence)
+    {
+        UINT h = (UINT)(((UINT64)f >> 4) * 2654435761u) & 63;
+        for (int k = 0; k < 64; ++k)
+        {
+            PollCount& p = g_polls[(h + k) & 63];
+            void* cur = p.fence;
+            if (cur == f) { InterlockedIncrement(&p.n); break; }
+            if (!cur && InterlockedCompareExchangePointer((PVOID*)&p.fence, f, NULL) == NULL) { InterlockedIncrement(&p.n); break; }
+        }
+    }
+    return o_FenceCompleted(f);
+}
+static HRESULT STDMETHODCALLTYPE h_FenceSignal(ID3D12Fence* f, UINT64 v)
+{
+    LONGLONG now = Now();
+    for (int i = 0; i < 128; ++i)
+    {
+        PendWait& w = g_pw[i];
+        if (w.live && w.fence == (void*)f && w.v <= v && InterlockedExchange(&w.live, 0))
+        {
+            LONG64 d = now - w.queued;
+            InterlockedIncrement(&g_cpuSigCount);
+            for (LONG64 m = g_cpuSigMax; d > m; m = g_cpuSigMax)
+                if (InterlockedCompareExchange64(&g_cpuSigMax, d, m) == m) break;
+        }
+    }
+    return o_FenceSignal(f, v);
+}
+// GLIDEPATH: [Diagnostics] GpuProfile - GPU timestamps around every submission to the game's
+// main direct queue and to its compute queues. Each ExecuteCommandLists gets a tiny list of
+// ours before and after it (a timestamp each); every queue's timestamps are turned into CPU
+// time with its own clock calibration, so the queues line up. A frame whose main-queue work
+// spans 20 ms or more is written out: busy and idle time on the main queue, the waits put
+// in before its idle gap, what the compute queues were doing in the meantime, and which
+// GPU fence the CPU kept checking (GetCompletedValue) during the frame.
+struct ProfSlot { ID3D12CommandAllocator* alloc; ID3D12GraphicsCommandList* begin; ID3D12GraphicsCommandList* end;
+                  volatile LONG64 frame; UINT lists; LONGLONG cpuAt; int queue; char note[96]; };
+static char g_waitNote[96];   // waits put on the main queue since its last submission (g_profLock)
+static const int PROF_SLOTS = 512;            // per list type: DIRECT, COMPUTE
+static ProfSlot g_prof[3][PROF_SLOTS];   // DIRECT (main queue), COMPUTE, COPY
+static ID3D12QueryHeap* g_profHeapCopy = NULL;   // copy queues need their own timestamp heap
+static ID3D12QueryHeap* g_profHeap = NULL;    // 2 x PROF_SLOTS x 2 timestamps
+static ID3D12Resource* g_profRead = NULL;
+static UINT64* g_profMap = NULL;
+static int g_profOn = -1;
+static LONG g_profNext[3] = { 0, 0, 0 };
+static SRWLOCK g_profLock = SRWLOCK_INIT;
+static volatile LONG g_profLogged = 0;
+struct ProfCal { UINT64 gpu0, freq; LONGLONG cpu0; bool ok; };
+static ProfCal g_profCal[16];
+static const char* QueueType(int t);
+static void PollReport(char* out, size_t n);
+static LONGLONG ProfCpu(int queue, UINT64 ts)
+{
+    const ProfCal& c = g_profCal[queue & 15];
+    if (!c.ok || !c.freq) return 0;
+    double d = ((double)(INT64)(ts - c.gpu0)) / (double)c.freq;   // seconds after calibration
+    return c.cpu0 + (LONGLONG)(d * (double)g_qpcFreq);
+}
+static void ProfAnalyze(UINT64 v)
+{
+    if (g_profOn != 1 || !g_profMap) return;
+    struct E { LONGLONG b, e; UINT lists; LONGLONG cpuAt; const char* note; int queue; } ev[256], ot[512]; int n = 0, no = 0;
+    for (int ty = 0; ty < 3; ++ty)
+        for (int i = 0; i < PROF_SLOTS; ++i)
+        {
+            const ProfSlot& sl = g_prof[ty][i];
+            if ((UINT64)sl.frame != v) continue;
+            int qi = (ty * PROF_SLOTS + i) * 2;
+            UINT64 tb = g_profMap[qi], te = g_profMap[qi + 1];
+            if (!tb || te < tb) continue;
+            E x = { ProfCpu(sl.queue, tb), ProfCpu(sl.queue, te), sl.lists, sl.cpuAt, sl.note, sl.queue };
+            if (!x.b) continue;
+            if (ty == 0 && n < 256) ev[n++] = x; else if (ty > 0 && no < 512) ot[no++] = x;
+        }
+    if (n < 1) return;
+    std::sort(ev, ev + n, [](const E& a, const E& b) { return a.b < b.b; });
+    double span = Ms(ev[n - 1].e - ev[0].b), busy = 0, idle = 0, worstGap = 0; int wg = -1;
+    for (int i = 0; i < n; ++i)
+    {
+        busy += Ms(ev[i].e - ev[i].b);
+        if (i && ev[i].b > ev[i - 1].e) { double g = Ms(ev[i].b - ev[i - 1].e); idle += g; if (g > worstGap) { worstGap = g; wg = i; } }
+    }
+    if (span < 20.0 || InterlockedIncrement(&g_profLogged) > 400) return;
+    // compute queues: busy time inside the frame's span, and inside the longest idle gap
+    double qb[16] = {}, qg[16] = {};
+    LONGLONG gapB = wg > 0 ? ev[wg - 1].e : 0, gapE = wg > 0 ? ev[wg].b : 0;
+    for (int i = 0; i < no; ++i)
+    {
+        LONGLONG b = max(ot[i].b, ev[0].b), e = min(ot[i].e, ev[n - 1].e);
+        if (e > b) qb[ot[i].queue & 15] += Ms(e - b);
+        if (wg > 0) { LONGLONG gb = max(ot[i].b, gapB), ge = min(ot[i].e, gapE); if (ge > gb) qg[ot[i].queue & 15] += Ms(ge - gb); }
+    }
+    char other[300] = ""; int op = 0;
+    for (int q = 0; q < 16; ++q)
+        if (qb[q] >= 0.05)
+            op += _snprintf_s(other + op, sizeof(other) - op, _TRUNCATE, "%sQ%d busy %.1f ms (%.1f in the gap)", op ? ", " : "", q, qb[q], qg[q]);
+    char polls[200]; PollReport(polls, sizeof(polls));
+    Log2("GPUFRAME %llu: main queue span %.1f ms = busy %.1f + idle %.1f | %d submissions | longest idle %.1f ms before #%d (submitted %.1f ms after #%d; queue waits before it: %s) | other queues: %s | CPU fence checks: %s",
+         (unsigned long long)v, span, busy, idle, n, worstGap, wg + 1,
+         wg > 0 ? Ms(ev[wg].cpuAt - ev[wg - 1].cpuAt) : 0.0, wg, wg > 0 && ev[wg].note[0] ? ev[wg].note : "none",
+         op ? other : "idle", polls);
+}
+static DWORD WINAPI GpuWatch(LPVOID)
+{
+    SetThreadDescription(GetCurrentThread(), L"Glidepath GPU timing");
+    for (UINT64 v = 1;; ++v)
+    {
+        while ((UINT64)g_gpuSignalled < v) Sleep(1);
+        if (g_gpuFence->GetCompletedValue() < v)
+        {
+            g_gpuFence->SetEventOnCompletion(v, g_gpuEvent);
+            WaitForSingleObject(g_gpuEvent, 2000);
+        }
+        if (g_gpuFence->GetCompletedValue() == UINT64_MAX) return 0;   // device removed
+        g_gpuDone[v & 255] = Now();
+        InterlockedExchange64(&g_gpuCompleted, (LONG64)v);
+        ProfAnalyze(v);
+    }
+}
+// GLIDEPATH: [Diagnostics] SleepLog - every Sleep (NtDelayExecution) the game's threads
+// make: per frame and thread, how many, how long in all, the longest asked for and where in
+// the game's code it came from. Wild Hearts' main thread sleeps ~33 ms at a time while
+// nothing else runs (2026-12-02): a poll loop of 1 ms sleeps, or one long deliberate one?
+struct SleepAcc { volatile DWORD tid; volatile LONG n; volatile LONG64 total, maxReq, maxAct; void* volatile maxFrom; };
+static SleepAcc g_sleep[64];
+typedef LONG (NTAPI* PFN_NtDelay)(BOOLEAN, PLARGE_INTEGER);
+static PFN_NtDelay o_NtDelay = NULL;
+static volatile LONG64 g_shortOver = 0;      // worst (actual - asked) of a sleep asking <= 2 ms, this frame
+static volatile DWORD g_shortOverTid = 0;
+static volatile DWORD g_presentTid = 0;
+static volatile LONG g_shortHist[4];   // short sleeps by how long they took: <2, 2-10, 10-20, >=20 ms
+// GLIDEPATH: suspension watcher - is a thread frozen (suspended) rather than sleeping late?
+// Reads the present thread's suspend count about 2,000 times a second.
+static volatile LONG g_suspSeen = 0;        // samples with the present thread suspended, this frame
+static volatile LONG g_suspSamples = 0;
+static DWORD WINAPI SuspendWatch(LPVOID)
+{
+    SetThreadDescription(GetCurrentThread(), L"Glidepath suspend watcher");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    typedef LONG (NTAPI* PFN_NtQIT)(HANDLE, int, PVOID, ULONG, PULONG);
+    PFN_NtQIT qit = (PFN_NtQIT)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    DWORD tid = 0; HANDLE h = NULL;
+    for (;;)
+    {
+        if (g_presentTid != tid)
+        {
+            if (h) CloseHandle(h);
+            tid = g_presentTid;
+            h = tid ? OpenThread(THREAD_QUERY_INFORMATION, FALSE, tid) : NULL;
+        }
+        if (h && qit)
+        {
+            ULONG sc = 0;
+            if (qit(h, 35 /* ThreadSuspendCount */, &sc, sizeof(sc), NULL) >= 0)
+            { InterlockedIncrement(&g_suspSamples); if (sc) InterlockedIncrement(&g_suspSeen); }
+        }
+        LARGE_INTEGER d; d.QuadPart = -5000;   // 0.5 ms
+        o_NtDelay ? o_NtDelay(FALSE, &d) : SleepEx(1, FALSE);
+    }
+}
+static UINT_PTR g_exeLo = 0, g_exeHi = 0;
+static LONG NTAPI h_NtDelay(BOOLEAN alertable, PLARGE_INTEGER iv)
+{
+    LONGLONG t0 = Now();
+    LONG st = o_NtDelay(alertable, iv);
+    LONGLONG act = Now() - t0;
+    DWORD tid = GetCurrentThreadId();
+    UINT h = (tid * 2654435761u) & 63;
+    for (int k = 0; k < 64; ++k)
+    {
+        SleepAcc& a = g_sleep[(h + k) & 63];
+        DWORD cur = a.tid;
+        if (cur != tid && !(cur == 0 && InterlockedCompareExchange((volatile LONG*)&a.tid, (LONG)tid, 0) == 0)) continue;
+        InterlockedIncrement(&a.n);
+        InterlockedAdd64(&a.total, act);
+        LONG64 req = (iv && iv->QuadPart < 0) ? -iv->QuadPart : 0;   // 100 ns units, relative
+        if (req <= 10000)
+        {
+            double am = Ms(act);
+            InterlockedIncrement(&g_shortHist[am < 2 ? 0 : am < 10 ? 1 : am < 20 ? 2 : 3]);
+        }
+        if (req <= 20000)
+        {
+            LONG64 over = act - req * (LONG64)g_qpcFreq / 10000000;
+            for (LONG64 m = g_shortOver; over > m; m = g_shortOver)
+                if (InterlockedCompareExchange64(&g_shortOver, over, m) == m) { g_shortOverTid = tid; break; }
+        }
+        if (act > a.maxAct)
+        {
+            void* from = NULL;
+            void* frames[12]; USHORT nf = RtlCaptureStackBackTrace(1, 12, frames, NULL);
+            for (USHORT f = 0; f < nf; ++f)
+                if ((UINT_PTR)frames[f] >= g_exeLo && (UINT_PTR)frames[f] < g_exeHi) { from = frames[f]; break; }
+            a.maxAct = act; a.maxReq = req; a.maxFrom = from;
+        }
+        break;
+    }
+    return st;
+}
+// the two threads that slept longest since the last call (the frame), and reset
+static void SleepReport(char* out, size_t cap)
+{
+    struct T { DWORD tid; LONG n; LONG64 total, maxReq, maxAct; void* from; } top[2] = {};
+    for (int k = 0; k < 64; ++k)
+    {
+        SleepAcc& a = g_sleep[k];
+        if (!a.tid) continue;
+        T t = { a.tid, InterlockedExchange(&a.n, 0), InterlockedExchange64(&a.total, 0), a.maxReq, a.maxAct, a.maxFrom };
+        a.maxAct = 0; a.maxReq = 0; a.maxFrom = NULL;
+        if (!t.n) continue;
+        for (int j = 0; j < 2; ++j)
+            if (t.total > top[j].total) { if (j == 0) top[1] = top[0]; top[j] = t; break; }
+    }
+    size_t o = 0; out[0] = 0;
+    for (int j = 0; j < 2 && top[j].n; ++j)
+        o += _snprintf_s(out + o, cap - o, _TRUNCATE, "%sthread %lu slept %.1f ms in %ld sleeps, longest %.1f ms (asked %.1f) from %s+0x%llX",
+                         j ? "; " : "", top[j].tid, Ms(top[j].total), top[j].n, Ms(top[j].maxAct), top[j].maxReq / 10000.0,
+                         top[j].from ? "exe" : "?", top[j].from ? (unsigned long long)((UINT_PTR)top[j].from - g_exeLo) : 0ull);
+    if (!out[0]) strcpy_s(out, cap, "none");
+    size_t l = strlen(out);
+    LONG64 ov = InterlockedExchange64(&g_shortOver, 0);
+    LONG ss = InterlockedExchange(&g_suspSeen, 0), sn = InterlockedExchange(&g_suspSamples, 0);
+    _snprintf_s(out + l, cap - l, _TRUNCATE, " | worst short sleep overshoot %.1f ms (thread %lu, present thread %lu) | present thread found suspended in %ld of %ld checks",
+                Ms(ov), g_shortOverTid, g_presentTid, ss, sn);
+}
+// how many logical processors Windows has parked right now
+static UINT64 g_parkedMask = 0;
+static int ParkedCores(int* total)
+{
+    UINT64 mask = 0;
+    static BYTE buf[16384]; ULONG len = 0; int parked = 0, n = 0;
+    if (!GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf, sizeof(buf), &len, GetCurrentProcess(), 0)) { *total = 0; return -1; }
+    for (ULONG o = 0; o < len; )
+    {
+        auto* c = (PSYSTEM_CPU_SET_INFORMATION)(buf + o);
+        if (c->Type == CpuSetInformation) { ++n; if (c->CpuSet.Parked) { ++parked; if (c->CpuSet.LogicalProcessorIndex < 64) mask |= 1ull << c->CpuSet.LogicalProcessorIndex; } }
+        o += c->Size;
+    }
+    g_parkedMask = mask; *total = n; return parked;
+}
+static void GpuMark();
 static void OnFrame();
 // GLIDEPATH 0.4: the kernel present calls (win32u) - every DXGI present ends in one of
 // these, below anything that hooks Present itself. Used for frame timing when the
@@ -2753,6 +3232,39 @@ static void OnFrame()
 
     double ms = Ms(ft);
     bool hitch = ms >= g_cfg.hitchMs;
+    GpuMark();
+    // GPU: frames still in flight, and the gaps between the last three GPU frame ends
+    // GLIDEPATH: the process's disk reads this frame and the four before it
+    static IO_COUNTERS ioLast = {}; static ULONGLONG ioOps[5] = {}, ioBytes[5] = {}; static int ioAt = 0;
+    {
+        IO_COUNTERS io = {};
+        if (GetProcessIoCounters(GetCurrentProcess(), &io))
+        {
+            ioAt = (ioAt + 1) % 5;
+            ioOps[ioAt] = ioLast.ReadOperationCount ? io.ReadOperationCount - ioLast.ReadOperationCount : 0;
+            ioBytes[ioAt] = ioLast.ReadTransferCount ? io.ReadTransferCount - ioLast.ReadTransferCount : 0;
+            ioLast = io;
+        }
+    }
+    LONG cpuSigN = InterlockedExchange(&g_cpuSigCount, 0);
+    double cpuSigMs = Ms(InterlockedExchange64(&g_cpuSigMax, 0));
+    g_presentTid = GetCurrentThreadId();
+    char sleeps[420]; if (o_NtDelay) SleepReport(sleeps, sizeof(sleeps)); else strcpy_s(sleeps, sizeof(sleeps), "off");
+    char gpu[400] = "gpu n/a";
+    {
+        LONG64 c = g_gpuCompleted, sgn = g_gpuSignalled;
+        if (c >= 4)
+            _snprintf_s(gpu, sizeof(gpu), _TRUNCATE, "gpu %lld in flight, last frames ended %.1f/%.1f/%.1f ms apart, %.1f/%.1f/%.1f ms after their Present",
+                        (long long)(sgn - c), Ms(g_gpuDone[c & 255] - g_gpuDone[(c - 1) & 255]),
+                        Ms(g_gpuDone[(c - 1) & 255] - g_gpuDone[(c - 2) & 255]), Ms(g_gpuDone[(c - 2) & 255] - g_gpuDone[(c - 3) & 255]),
+                        Ms(g_gpuDone[c & 255] - g_gpuSent[c & 255]), Ms(g_gpuDone[(c - 1) & 255] - g_gpuSent[(c - 1) & 255]),
+                        Ms(g_gpuDone[(c - 2) & 255] - g_gpuSent[(c - 2) & 255]));
+        size_t gl = strlen(gpu);
+        _snprintf_s(gpu + gl, sizeof(gpu) - gl, _TRUNCATE, " | GPU waits on CPU signals %ld, longest %.1f ms", cpuSigN, cpuSigMs);
+        gl = strlen(gpu);
+        _snprintf_s(gpu + gl, sizeof(gpu) - gl, _TRUNCATE, " | disk reads this frame %llu (%.1f MB), 4 frames before: %llu/%llu/%llu/%llu",
+                    ioOps[ioAt], ioBytes[ioAt] / 1048576.0, ioOps[(ioAt + 4) % 5], ioOps[(ioAt + 3) % 5], ioOps[(ioAt + 2) % 5], ioOps[(ioAt + 1) % 5]);
+    }
     NoteFrame(now, ms);
     g_stats.frames++; g_stats.frameMs += ms; if (ms > g_stats.worstMs) g_stats.worstMs = ms;
     g_stats.creates += creates; g_stats.mb += by / 1048576.0;
@@ -2773,22 +3285,26 @@ static void OnFrame()
 
     if (hitch && g_cfg.logging >= 2)
     {
+        int pkN = 0, pk = ParkedCores(&pkN);
         char tops[256]; int p = 0; tops[0] = 0;
         for (int k = 0; k < 3 && top[k].slot >= 0; ++k)
             p += _snprintf_s(tops + p, sizeof(tops) - p, _TRUNCATE, "%s%s %.1f ms/%ld (wait %.1f)",
                              k ? ", " : "", g_slots[top[k].slot].name, Ms(top[k].ticks), top[k].n, Ms(top[k].wait));
         Log2("HITCH %.1f ms | creates %ld (committed %ld, sub %ld, heap %ld, placed %ld, reserved %ld, residency %ld) %.1f MB"
             " | thread-ms in creates %.1f (residency wait %.1f) | other KMT waits %.1f | pipelines %ld %.1f ms (longest %.1f)"
-            " | fix %s | top: %s | ends at %.1f ms",
+            " | fix %s | top: %s | %s | sleeps: %s | parked cores %d of %d (mask 0x%llX) | ends at %.1f ms",
             ms, creates, cnt[C_COMMITTED], cnt[C_SUB], cnt[C_HEAP], cnt[C_PLACED], cnt[C_RESERVED], cnt[C_RESIDENCY],
             by / 1048576.0, Ms(ct), Ms(wt), Ms(ot), psos, psoMs, psoLongest, g_sub.on ? "on" : "off", tops[0] ? tops : "-",
-            Ms(now - g_qpc0));
+            gpu, sleeps, pk, pkN, (unsigned long long)g_parkedMask, Ms(now - g_qpc0));
     }
 
     if (Ms(now - g_stats.windowStart) >= 30000.0)
     {
         char vram[160];
         VramText(vram, sizeof(vram));
+        if (o_NtDelay)
+            Log2("SLEEPS: sleeps asking <= 1 ms took <2 ms %ld times, 2-10 ms %ld, 10-20 ms %ld, >= 20 ms %ld (this window)",
+                 InterlockedExchange(&g_shortHist[0], 0), InterlockedExchange(&g_shortHist[1], 0), InterlockedExchange(&g_shortHist[2], 0), InterlockedExchange(&g_shortHist[3], 0));
         Log2("STATS %.0f s: %ld frames, avg %.2f ms, worst %.1f ms, hitches %ld | creates %ld (%.1f/frame) %.1f MB"
             " | thread-ms in creates %.1f (residency wait %.1f) | pipelines %ld %.1f ms (longest %.1f)"
             " | command allocators made: direct %ld, compute %ld, copy %ld | %s",
@@ -2918,8 +3434,21 @@ static void NoteDisplay(IDXGISwapChain* sc)
 // them while the game keeps drawing (Q5/Q6). Counted here, with who called Present last.
 static volatile LONG g_presentCalls = 0, g_submitsAll = 0;
 static void* volatile g_lastPresentCaller = NULL;
+static void NotePresent(IDXGISwapChain* sc, UINT sync, UINT flags)
+{
+    static UINT lastSync = 99, lastFlags = 0xFFFFFFFF; static IDXGISwapChain* lastSc = NULL;
+    if (sync == lastSync && flags == lastFlags && sc == lastSc) return;
+    lastSync = sync; lastFlags = flags; lastSc = sc;
+    DXGI_SWAP_CHAIN_DESC d = {};
+    sc->GetDesc(&d);
+    UINT lat = 0; IDXGISwapChain2* sc2 = NULL;
+    if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain2), (void**)&sc2)) && sc2) { sc2->GetMaximumFrameLatency(&lat); sc2->Release(); }
+    Log("PRESENT: sync interval %u, flags 0x%X | swap chain %ux%u, %u buffers, swap effect %u, flags 0x%X, max frame latency %u",
+        sync, flags, d.BufferDesc.Width, d.BufferDesc.Height, d.BufferCount, (UINT)d.SwapEffect, d.Flags, lat);
+}
 static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
+    NotePresent(sc, sync, flags);
     InterlockedIncrement(&g_presentCalls);
     g_lastPresentCaller = _ReturnAddress();
     if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); }
@@ -2931,6 +3460,7 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT f
 }
 static HRESULT STDMETHODCALLTYPE h_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp)
 {
+    NotePresent(sc, sync, flags);
     InterlockedIncrement(&g_presentCalls);
     g_lastPresentCaller = _ReturnAddress();
     if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); }
@@ -3775,6 +4305,38 @@ static PFN_CreateCommandQueue  o_CreateCommandQueue = NULL;
 static PFN_CreateCommandQueue1 o_CreateCommandQueue1 = NULL;
 static PFN_ExecuteCommandLists o_ExecuteCommandLists = NULL;
 static PFN_QueueFence          o_Signal = NULL, o_Wait = NULL;
+static void GpuMark()
+{
+    ID3D12CommandQueue* q = g_gpuQ;
+    if (!q || !o_Signal) return;
+    if (!g_gpuFence)
+    {
+        ID3D12Device* dev = NULL;
+        if (FAILED(q->GetDevice(__uuidof(ID3D12Device), (void**)&dev)) || !dev) return;
+        HRESULT hr = dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&g_gpuFence);
+        dev->Release();
+        if (FAILED(hr) || !g_gpuFence) { g_gpuFence = NULL; return; }
+        g_gpuEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+        GpPatchSlot(*(void***)g_gpuFence, 10, (void*)h_FenceSignal, (void**)&o_FenceSignal);   // ID3D12Fence::Signal
+        GpPatchSlot(*(void***)g_gpuFence, 8, (void*)h_FenceCompleted, (void**)&o_FenceCompleted);   // ID3D12Fence::GetCompletedValue
+        if (GetPrivateProfileIntA("Diagnostics", "SleepLog", 0, g_files.iniPath))
+        {
+            BYTE* exe = (BYTE*)GetModuleHandleW(NULL);
+            IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
+            g_exeLo = (UINT_PTR)exe; g_exeHi = g_exeLo + nt->OptionalHeader.SizeOfImage;
+            void* nd = (void*)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDelayExecution");
+            bool hooked = nd && GpHookCode(nd, (void*)h_NtDelay, (void**)&o_NtDelay);
+            Log("SLEEPLOG: %s", hooked ? "NtDelayExecution hooked - the longest sleeps per frame go on each HITCH line" : "hook failed");
+            HANDLE sw = CreateThread(NULL, 0, SuspendWatch, NULL, 0, NULL);
+            if (sw) CloseHandle(sw);
+        }
+        HANDLE t = CreateThread(NULL, 0, GpuWatch, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+    LONG64 v = g_gpuSignalled + 1;
+    g_gpuSent[v & 255] = Now();
+    if (SUCCEEDED(o_Signal(q, g_gpuFence, (UINT64)v))) InterlockedExchange64(&g_gpuSignalled, v);
+}
 
 static int QueueIndex(void* q)
 {
@@ -3805,8 +4367,99 @@ static void STDMETHODCALLTYPE h_ExecuteCommandLists(ID3D12CommandQueue* q, UINT 
     int i = QueueIndex(q);
     InterlockedIncrement(&g_submitsAll);
     if (i >= 0) { InterlockedIncrement(&g_queues[i].submits); InterlockedAdd(&g_queues[i].lists, (LONG)n); }
+    if (i >= 0 && g_queues[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT && g_gpuQ != q) InterlockedExchangePointer((PVOID*)&g_gpuQ, q);
     if ((g_rtQueued > 0 || g_rtInFlight) && q != g_rtQ)   // GLIDEPATH 0.4: pooled render targets are initialized first
         RtInitFlush(q, i >= 0 && g_queues[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT);
+    if (g_profOn < 0) g_profOn = GetPrivateProfileIntA("Diagnostics", "GpuProfile", 0, g_files.iniPath) ? 1 : 0;
+    int pty = i < 0 ? -1 : (q == g_gpuQ ? 0 : g_queues[i].type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 :
+                                         g_queues[i].type == D3D12_COMMAND_LIST_TYPE_COPY ? 2 : -1);
+    if (pty == 2 && g_profHeap && !g_profHeapCopy) pty = -1;
+    if (g_profOn == 1 && pty >= 0 && g_gpuFence && n > 0 && n < 60 && i < 16)
+    {
+        AcquireSRWLockExclusive(&g_profLock);
+        if (!g_profHeap)
+        {
+            ID3D12Device* dev = NULL;
+            bool ok = SUCCEEDED(q->GetDevice(__uuidof(ID3D12Device), (void**)&dev)) && dev;
+            D3D12_QUERY_HEAP_DESC hd = { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 3 * PROF_SLOTS * 2, 0 };
+            ok = ok && SUCCEEDED(dev->CreateQueryHeap(&hd, __uuidof(ID3D12QueryHeap), (void**)&g_profHeap));
+            D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_READBACK };
+            D3D12_RESOURCE_DESC rd = {}; rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = 3 * PROF_SLOTS * 16; rd.Height = 1;
+            rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ok = ok && SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, __uuidof(ID3D12Resource), (void**)&g_profRead));
+            ok = ok && SUCCEEDED(g_profRead->Map(0, NULL, (void**)&g_profMap));
+            D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3 = {};
+            if (ok && SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof(o3))) && o3.CopyQueueTimestampQueriesSupported)
+            {
+                D3D12_QUERY_HEAP_DESC hc = { D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, PROF_SLOTS * 2, 0 };
+                if (FAILED(dev->CreateQueryHeap(&hc, __uuidof(ID3D12QueryHeap), (void**)&g_profHeapCopy))) g_profHeapCopy = NULL;
+            }
+            for (int ty = 0; ok && ty < (g_profHeapCopy ? 3 : 2); ++ty)
+            {
+                D3D12_COMMAND_LIST_TYPE lt = ty == 2 ? D3D12_COMMAND_LIST_TYPE_COPY : ty ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
+                for (int k = 0; ok && k < PROF_SLOTS; ++k)
+                {
+                    ProfSlot& sl = g_prof[ty][k]; sl.frame = -1;
+                    ok = SUCCEEDED(dev->CreateCommandAllocator(lt, __uuidof(ID3D12CommandAllocator), (void**)&sl.alloc)) &&
+                         SUCCEEDED(dev->CreateCommandList(0, lt, sl.alloc, NULL, __uuidof(ID3D12GraphicsCommandList), (void**)&sl.begin)) &&
+                         SUCCEEDED(sl.begin->Close()) &&
+                         SUCCEEDED(dev->CreateCommandList(0, lt, sl.alloc, NULL, __uuidof(ID3D12GraphicsCommandList), (void**)&sl.end)) &&
+                         SUCCEEDED(sl.end->Close());
+                }
+            }
+            if (dev) dev->Release();
+            if (!ok) { g_profOn = 0; Log("GPUPROFILE: setup failed - off"); }
+            else Log("GPUPROFILE: on - timestamps around each submission to the main direct queue, the compute queues%s", g_profHeapCopy ? " and the copy queues" : " (copy queues: no timestamp support)");
+        }
+        ProfCal& cal = g_profCal[i];
+        if (g_profOn == 1 && !cal.ok)
+        {
+            UINT64 g = 0, c = 0, f = 0;
+            if (SUCCEEDED(q->GetTimestampFrequency(&f)) && SUCCEEDED(q->GetClockCalibration(&g, &c)) && f)
+            { cal.gpu0 = g; cal.cpu0 = (LONGLONG)c; cal.freq = f; cal.ok = true; }
+        }
+        int k = -1;
+        if (g_profOn == 1 && cal.ok)
+            for (int tries = 0; tries < PROF_SLOTS; ++tries)
+            {
+                int c = (g_profNext[pty]++) % PROF_SLOTS;
+                // compute work can finish after the main queue's frame fence: keep its slots 16 frames longer
+                if (g_prof[pty][c].frame < 0 || (UINT64)g_prof[pty][c].frame + (pty ? 16 : 0) <= (UINT64)g_gpuCompleted) { k = c; break; }
+            }
+        if (k >= 0)
+        {
+            ProfSlot& sl = g_prof[pty][k];
+            UINT qi = (UINT)(pty * PROF_SLOTS + k) * 2;
+            g_profMap[qi] = g_profMap[qi + 1] = 0;   // not resolved yet reads as 0, never as an old frame's
+            bool ok = SUCCEEDED(sl.alloc->Reset()) && SUCCEEDED(sl.begin->Reset(sl.alloc, NULL));
+            ID3D12QueryHeap* hh = pty == 2 ? g_profHeapCopy : g_profHeap;
+            UINT hq = pty == 2 ? (UINT)k * 2 : qi;
+            if (ok) { sl.begin->EndQuery(hh, D3D12_QUERY_TYPE_TIMESTAMP, hq); ok = SUCCEEDED(sl.begin->Close()); }
+            ok = ok && SUCCEEDED(sl.end->Reset(sl.alloc, NULL));
+            if (ok)
+            {
+                sl.end->EndQuery(hh, D3D12_QUERY_TYPE_TIMESTAMP, hq + 1);
+                sl.end->ResolveQueryData(hh, D3D12_QUERY_TYPE_TIMESTAMP, hq, 2, g_profRead, 8ull * qi);
+                ok = SUCCEEDED(sl.end->Close());
+            }
+            if (ok)
+            {
+                ID3D12CommandList* arr[64];
+                arr[0] = sl.begin;
+                for (UINT j = 0; j < n; ++j) arr[1 + j] = lists[j];
+                arr[1 + n] = sl.end;
+                sl.lists = n; sl.cpuAt = Now(); sl.queue = i;
+                if (pty == 0) { strncpy_s(sl.note, sizeof(sl.note), g_waitNote, _TRUNCATE); g_waitNote[0] = 0; }
+                else sl.note[0] = 0;
+                sl.frame = g_gpuSignalled + 1;
+                ReleaseSRWLockExclusive(&g_profLock);
+                o_ExecuteCommandLists(q, n + 2, arr);
+                return;
+            }
+            sl.frame = -1;
+        }
+        ReleaseSRWLockExclusive(&g_profLock);
+    }
     o_ExecuteCommandLists(q, n, lists);
 }
 
@@ -3821,6 +4474,31 @@ static HRESULT STDMETHODCALLTYPE h_Signal(ID3D12CommandQueue* q, ID3D12Fence* fe
     return o_Signal(q, fence, v);
 }
 
+// the fences the CPU checked most since the last report, with the queue that signals each
+static void PollReport(char* out, size_t cap)
+{
+    struct T { void* f; LONG n; } top[3] = {};
+    for (int k = 0; k < 64; ++k)
+    {
+        LONG c = InterlockedExchange(&g_polls[k].n, 0);
+        void* f = g_polls[k].fence;
+        if (!f || !c) continue;
+        for (int j = 0; j < 3; ++j)
+            if (c > top[j].n) { for (int m = 2; m > j; --m) top[m] = top[m - 1]; top[j].f = f; top[j].n = c; break; }
+    }
+    size_t o = 0; out[0] = 0;
+    for (int j = 0; j < 3 && top[j].f; ++j)
+    {
+        FenceOwner* fo = FenceSlot(top[j].f, false);
+        LONG from = fo ? fo->queue : -1;
+        char who[32];
+        if (from >= 0 && from < MAX_QUEUES) _snprintf_s(who, sizeof(who), _TRUNCATE, "Q%ld %s", from, QueueType(g_queues[from].type));
+        else strcpy_s(who, sizeof(who), "no queue");
+        o += _snprintf_s(out + o, cap - o, _TRUNCATE, "%s%ld x fence signalled by %s", o ? ", " : "", top[j].n, who);
+    }
+    if (!out[0]) strcpy_s(out, cap, "none");
+}
+static const char* QueueType(int t);
 static HRESULT STDMETHODCALLTYPE h_Wait(ID3D12CommandQueue* q, ID3D12Fence* fence, UINT64 v)
 {
     int i = QueueIndex(q);
@@ -3830,6 +4508,22 @@ static HRESULT STDMETHODCALLTYPE h_Wait(ID3D12CommandQueue* q, ID3D12Fence* fenc
         FenceOwner* f = FenceSlot(fence, false);
         LONG from = f ? f->queue : -1;
         InterlockedIncrement(&g_queues[i].waitOn[from >= 0 && from < MAX_QUEUES ? from : MAX_QUEUES]);
+        if (g_profOn == 1 && q == g_gpuQ)
+        {
+            char one[40];
+            bool done = fence->GetCompletedValue() >= v;
+            if (from >= 0) _snprintf_s(one, sizeof(one), _TRUNCATE, "Q%ld %s%s", from, QueueType(g_queues[from].type), done ? " (done)" : "");
+            else _snprintf_s(one, sizeof(one), _TRUNCATE, "fence %p%s", (void*)fence, done ? " (done)" : "");
+            AcquireSRWLockExclusive(&g_profLock);
+            size_t l = strlen(g_waitNote);
+            _snprintf_s(g_waitNote + l, sizeof(g_waitNote) - l, _TRUNCATE, "%s%s", l ? "; " : "", one);
+            ReleaseSRWLockExclusive(&g_profLock);
+        }
+        if (from < 0 && o_FenceSignal && g_queues[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT && fence->GetCompletedValue() < v)
+        {
+            PendWait& w = g_pw[(InterlockedIncrement(&g_pwNext) - 1) & 127];
+            w.live = 0; w.fence = fence; w.v = v; w.queued = Now(); InterlockedExchange(&w.live, 1);
+        }
     }
     return o_Wait(q, fence, v);
 }
@@ -5781,7 +6475,14 @@ static DWORD WINAPI InitThread(LPVOID)
             cpu, si.dwNumberOfProcessors, ms.ullTotalPhys / 1073741824.0, ms.ullAvailPhys / 1073741824.0,
             win, ver[0] ? ", " : "", ver);
     }
+    {
+        char self[MAX_PATH] = "";
+        GetModuleFileNameA(g_files.module, self, MAX_PATH);
+        Log("loaded as %s", self);
+    }
     KeepOnCacheCores(g_files.iniPath);
+    SetTimerResolution(g_files.iniPath);
+    HighPerformancePower(g_files.iniPath);
     // GLIDEPATH: loaded as version.dll (proxy.cpp); the Engine.ini step ran in DllMain
     Log("%s", g_ueSummary[0] ? g_ueSummary : "UE: (nothing done)");
     {   // GLIDEPATH: the pipeline recorder reads its file now, before the game's device exists
@@ -5824,6 +6525,7 @@ static DWORD WINAPI InitThread(LPVOID)
     if (mh != MH_OK) Log("MinHook init FAILED (%s) - nothing hooked", MH_StatusToString(mh));
     else
     {
+        PowerInstallExitHook();
         HookExport("gdi32.dll", "D3DKMTWaitForSynchronizationObjectFromCpu", (void*)h_KmtWait,
                    (void**)&o_KmtWait, "residency wait (D3DKMTWaitForSynchronizationObjectFromCpu)");
         {   // GLIDEPATH 0.4: [Input] Mode = record / replay (needs MinHook, so here)
@@ -5898,6 +6600,16 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
         // Nothing but thread creation under the loader lock (the Mouse Fix
         // rule): config I/O, LoadLibrary and hooking all run in InitThread.
         DisableThreadLibraryCalls(h);
+        // GLIDEPATH: the same file may sit beside the game under several names (winmm,
+        // version, dinput8, dxgi) when it isn't known which one the game loads from its
+        // folder - Wild Hearts' protected exe takes winmm and version from System32. Only
+        // the first copy loaded runs the fix; the others only pass calls through.
+        {
+            wchar_t name[64];
+            wsprintfW(name, L"Local\\Glidepath-%lu", GetCurrentProcessId());
+            HANDLE m = CreateMutexW(NULL, FALSE, name);   // kept open for the process's life
+            if (m && GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(m); return TRUE; }
+        }
         g_files.module = h;
         // GLIDEPATH: the game's Engine.ini has to be written before the engine
         // reads its config, so here rather than in InitThread (kernel32 + CRT

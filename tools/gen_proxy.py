@@ -12,7 +12,7 @@ are committed, so building doesn't need Python.
 import os
 import struct
 
-PROXIES = ["version.dll", "winmm.dll"]
+PROXIES = ["version.dll", "winmm.dll", "dinput8.dll", "dxgi.dll"]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SYS = os.path.join(os.environ["SystemRoot"], "System32")
 

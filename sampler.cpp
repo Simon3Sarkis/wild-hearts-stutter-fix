@@ -131,8 +131,8 @@ static const RUNTIME_FUNCTION* FuncOf(const Mod& m, UINT64 pc)
 // Samples
 // ----------------------------------------------------------------------------
 static const int MAX_FRAMES = 28;
-static const int MAX_THREADS = 8;
-static const int RING = 12288;   // ~4 s at 1000 Hz x 3 threads
+static const int MAX_THREADS = 64;
+static const int RING = 65536;   // ~4 s at 250 Hz x 64 threads
 
 struct Sample { LONGLONG qpc; BYTE thread, n; UINT64 pc[MAX_FRAMES]; };
 static Sample* s_ring;
@@ -205,6 +205,69 @@ static bool NameWanted(const char* name)
         if (n && _strnicmp(name, w, n) == 0) return true;
     }
     return false;
+}
+
+// Threads = * : for engines whose thread names aren't known (Wild Hearts' Katana engine).
+// Every 2 s each thread's CPU time is read; at 30 s and again at 60 s the threads that used
+// the most CPU since the last look (up to MAX_THREADS, Glidepath's own left out) are sampled,
+// and every named thread is listed once in the log with its CPU use.
+static void FindBusiestThreads(double secs)
+{
+    struct Seen { DWORD tid; ULONGLONG cpu; ULONGLONG delta; char name[48]; };
+    static Seen seen[1024]; static int nSeen = 0; static int picks = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te = { sizeof(te) };
+    DWORD me = GetCurrentProcessId();
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+    {
+        if (te.th32OwnerProcessID != me) continue;
+        HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        if (!h) continue;
+        FILETIME c, x, k, u; ULONGLONG cpu = 0;
+        if (GetThreadTimes(h, &c, &x, &k, &u))
+            cpu = (((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime);
+        int i = 0;
+        while (i < nSeen && seen[i].tid != te.th32ThreadID) ++i;
+        if (i == nSeen)
+        {
+            if (nSeen >= 1024) { CloseHandle(h); continue; }
+            ++nSeen; seen[i].tid = te.th32ThreadID; seen[i].cpu = cpu; seen[i].delta = 0; seen[i].name[0] = 0;
+            PWSTR wname = NULL;
+            if (SUCCEEDED(GetThreadDescription(h, &wname)) && wname)
+            { WideCharToMultiByte(CP_UTF8, 0, wname, -1, seen[i].name, sizeof(seen[i].name), NULL, NULL); LocalFree(wname); }
+        }
+        else { seen[i].delta = cpu - seen[i].cpu; seen[i].cpu = cpu; }
+        CloseHandle(h);
+    }
+    CloseHandle(snap);
+    if (!((picks == 0 && secs >= 30) || (picks == 1 && secs >= 60) || (picks == 2 && secs >= 90))) return;
+    ++picks;
+    // the busiest since the last look
+    int order[1024]; for (int i = 0; i < nSeen; ++i) order[i] = i;
+    std::sort(order, order + nSeen, [](int a, int b) { return seen[a].delta > seen[b].delta; });
+    if (picks == 1)
+        for (int j = 0; j < nSeen && j < 24; ++j)
+            SLOG("HITCHREC: thread %lu '%s' - %.0f%% of a core over the last 2 s", seen[order[j]].tid, seen[order[j]].name[0] ? seen[order[j]].name : "(no name)", seen[order[j]].delta / 200000.0);
+    for (int j = 0; j < nSeen && s_nThreads < MAX_THREADS; ++j)
+    {
+        Seen& s = seen[order[j]];
+        // any thread that has done real work: a loading thread is busy only in bursts (Wild Hearts)
+        if ((s.delta < 10000 && s.cpu < 3000000) || !_strnicmp(s.name, "Glidepath", 9) || s.tid == GetCurrentThreadId()) continue;
+        bool known = false;
+        for (int t = 0; t < s_nThreads && !known; ++t) known = s_threads[t].tid == s.tid;
+        if (known) continue;
+        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, s.tid);
+        if (!h) continue;
+        Tracked& t = s_threads[s_nThreads++];
+        t.tid = s.tid; t.h = h;
+        if (s.name[0]) strncpy_s(t.name, sizeof(t.name), s.name, _TRUNCATE);
+        else _snprintf_s(t.name, sizeof(t.name), _TRUNCATE, "thread%lu", s.tid);
+        typedef LONG (NTAPI* PFN_NtQIT)(HANDLE, int, PVOID, ULONG, PULONG);
+        static PFN_NtQIT qit = (PFN_NtQIT)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+        ULONG io = 99; if (qit) qit(h, 43 /* ThreadIoPriority */, &io, sizeof(io), NULL);
+        SLOG("HITCHREC: sampling %s (thread %lu, %.1f%% of a core lately, %.2f s CPU so far, priority %d, I/O priority %lu)", t.name, s.tid, s.delta / 200000.0, s.cpu / 1e7, GetThreadPriority(h), io);
+    }
 }
 
 static void FindThreads()
@@ -338,7 +401,9 @@ static DWORD WINAPI SamplerThread(LPVOID)
         if (q.QuadPart - lastScan > s_freq * 2)   // new threads and modules every 2 s
         {
             lastScan = q.QuadPart;
-            if (s_nThreads < MAX_THREADS) FindThreads();   // until every configured thread is found (new ones keep appearing)
+            static LONGLONG t0 = q.QuadPart;
+            if (s_names[0] == '*') FindBusiestThreads((double)(q.QuadPart - t0) / s_freq);
+            else if (s_nThreads < MAX_THREADS) FindThreads();   // until every configured thread is found (new ones keep appearing)
             BuildModules();
         }
         for (int t = 0; t < s_nThreads; ++t) SampleThread(t);
